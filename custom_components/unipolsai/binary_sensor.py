@@ -1,6 +1,5 @@
 """Binary sensor UnipolSai: GPS in corso, auto spostata, uscita zona."""
 import logging
-from datetime import datetime
 
 from homeassistant.components.binary_sensor import BinarySensorEntity, BinarySensorDeviceClass
 from homeassistant.config_entries import ConfigEntry
@@ -27,6 +26,10 @@ class _BaseBinary(CoordinatorEntity, BinarySensorEntity):
     def __init__(self, coordinator: UnipolSaiCoordinator, entry: ConfigEntry):
         super().__init__(coordinator)
         self._entry = entry
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.position_available
 
     @property
     def device_info(self):

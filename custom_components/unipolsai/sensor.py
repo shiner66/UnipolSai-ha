@@ -77,9 +77,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
 
 class _BaseSensor(CoordinatorEntity, SensorEntity):
+    # Contratto e statistiche hanno una fonte propria e non seguono il GPS.
+    _requires_position = True
+
     def __init__(self, coordinator: UnipolSaiCoordinator, entry: ConfigEntry):
         super().__init__(coordinator)
         self._entry = entry
+
+    @property
+    def available(self) -> bool:
+        return super().available and (
+            not self._requires_position or self.coordinator.position_available
+        )
 
     @property
     def device_info(self):
@@ -264,6 +273,8 @@ class UnipolSaiTargetAreaRadiusSensor(_BaseSensor):
 # ==============================================================
 
 class _ContractBaseSensor(_BaseSensor):
+    _requires_position = False
+
     @property
     def _cd(self) -> dict:
         return self.coordinator.contract_data or {}
@@ -358,6 +369,8 @@ class UnipolSaiNextRataSensor(_ContractBaseSensor):
 
 class _UsageSensor(_BaseSensor):
     """Base per sensori vehicleUsages."""
+
+    _requires_position = False
 
     @property
     def _vu(self) -> dict:

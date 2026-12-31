@@ -8,6 +8,7 @@ from math import isfinite
 
 import aiohttp
 
+from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -16,7 +17,6 @@ from .const import (
     DOMAIN,
     BASE_URL,
     LOGIN_URL,
-    CONTRATTI_TELEMATICI_URL,
     LAST_POSITION_URL,
     LAST_NOTIFICATIONS_URL,
     LAST_TARGET_AREA_URL,
@@ -46,6 +46,24 @@ NOMINATIM_USER_AGENT = (
 )
 
 
+class UnipolSaiApiError(UpdateFailed):
+    """Il server UnipolSai ha risposto, ma con un errore."""
+
+
+def _describe_error(status: int, payload) -> str:
+    """Riassume una risposta di errore senza esporre altri dati del payload."""
+    if not isinstance(payload, dict):
+        return f"HTTP {status}"
+    code = payload.get("codice") or payload.get("errorCode")
+    text = (
+        payload.get("dettaglio")
+        or payload.get("messaggio")
+        or payload.get("errorMessage")
+    )
+    details = ": ".join(str(value)[:200] for value in (code, text) if value)
+    return f"HTTP {status} ({details})" if details else f"HTTP {status}"
+
+
 class UnipolSaiCoordinator(DataUpdateCoordinator):
 
     def __init__(
@@ -59,7 +77,11 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
         self.username = username
         self.password = password
         self.targa = targa.upper().replace(" ", "")
-        self._token = None
+        self._token: str | None = None
+        self._login_lock = asyncio.Lock()
+        self._login_failed_for: str | None = None
+        # Errore del servizio telematico; None quando la posizione è aggiornata.
+        self.position_error: str | None = None
         # UnipolSai lega il JWT anche ai cookie creati durante il login.
         # Ogni config entry deve quindi avere il proprio CookieJar: usare la
         # sessione globale di Home Assistant farebbe interferire account diversi.
@@ -134,36 +156,82 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
         return token
 
     async def _ensure_token(self) -> None:
-        if not self._token:
-            self._token = await self._login()
+        async with self._login_lock:
+            if not self._token:
+                self._token = await self._login()
+
+    async def _renew_token(self, rejected: str | None) -> None:
+        """Rinnova la sessione una sola volta per ogni token rifiutato.
+
+        Le richieste partono in parallelo: chi arriva dopo riusa il login già
+        fatto, o il suo fallimento, senza ripetere tentativi con la password.
+        """
+        async with self._login_lock:
+            if self._token and self._token != rejected:
+                return
+            if rejected is not None and self._login_failed_for == rejected:
+                raise UpdateFailed("Sessione scaduta e nuovo login non riuscito")
+            self._token = None
+            # I cookie della sessione scaduta non devono accompagnare il login.
+            self._session.cookie_jar.clear()
+            try:
+                self._token = await self._login()
+            except Exception:
+                self._login_failed_for = rejected
+                raise
+            self._login_failed_for = None
 
     def _auth_headers(self) -> dict:
         return {**APP_HEADERS, "Authorization": f"Bearer {self._token}"}
+
+    async def _request_json(self, method: str, url: str, **kwargs):
+        """Esegue una chiamata autenticata, rinnovando la sessione se scaduta.
+
+        Il JWT non valido produce 401; il cookie di sessione mancante o scaduto
+        produce 403 dal gateway. In entrambi i casi si rifà il login e si
+        ripete la richiesta una sola volta.
+        """
+        session = await self._get_session()
+        for attempt in range(2):
+            token = self._token
+            async with getattr(session, method)(
+                url, headers=self._auth_headers(), **kwargs
+            ) as resp:
+                status = resp.status
+                try:
+                    payload = await resp.json(content_type=None)
+                except ValueError:
+                    payload = None
+            if status in (401, 403) and attempt == 0:
+                await self._renew_token(token)
+                continue
+            break
+        if status != 200:
+            raise UnipolSaiApiError(_describe_error(status, payload))
+        if payload is None:
+            raise UnipolSaiApiError("risposta non valida (JSON assente)")
+        return payload
 
     # ------------------------------------------------------------------
     # Posizione GPS
     # ------------------------------------------------------------------
 
     async def _fetch_position(self, force_update: bool = False) -> dict:
-        session = await self._get_session()
         url = LAST_POSITION_URL.format(targa=self.targa)
-        headers = self._auth_headers()
         params = {"update": "true" if force_update else "false"}
+        try:
+            result = await self._request_json("get", url, params=params)
+        except UnipolSaiApiError as err:
+            raise UnipolSaiApiError(f"Errore posizione: {err}") from err
 
-        async with session.get(url, headers=headers, params=params) as resp:
-            if resp.status == 401:
-                self._token = await self._login()
-                headers = self._auth_headers()
-                async with session.get(url, headers=headers, params=params) as r2:
-                    result = await r2.json(content_type=None)
-            elif resp.status != 200:
-                raise UpdateFailed(f"Errore posizione: HTTP {resp.status}")
-            else:
-                result = await resp.json(content_type=None)
-
-        if result.get("operationResult", {}).get("type") != 0:
-            raise UpdateFailed(f"Errore API posizione: {result}")
-        return result["lastPosition"]
+        operation = result.get("operationResult") or {}
+        position = result.get("lastPosition")
+        if operation.get("type") != 0 or not isinstance(position, dict):
+            raise UnipolSaiApiError(f"Errore API posizione: {operation}")
+        if self.position_error is not None:
+            _LOGGER.info("UnipolSai: posizione di nuovo disponibile")
+            self.position_error = None
+        return position
 
     # ------------------------------------------------------------------
     # Reverse geocoding (Nominatim/OpenStreetMap)
@@ -289,20 +357,15 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
     # ------------------------------------------------------------------
 
     async def _fetch_notifications(self, vas_type: str) -> list[dict]:
-        session = await self._get_session()
         url = LAST_NOTIFICATIONS_URL.format(targa=self.targa)
-        async with session.get(url, headers=self._auth_headers(), params={"vehicleVAS": vas_type}) as resp:
-            if resp.status == 401:
-                self._token = await self._login()
-                async with session.get(url, headers=self._auth_headers(), params={"vehicleVAS": vas_type}) as r2:
-                    result = await r2.json(content_type=None)
-            elif resp.status != 200:
-                return []
-            else:
-                result = await resp.json(content_type=None)
-        if result.get("operationResult", {}).get("type") != 0:
+        try:
+            result = await self._request_json("get", url, params={"vehicleVAS": vas_type})
+        except UnipolSaiApiError as err:
+            _LOGGER.debug("UnipolSai: notifiche %s non disponibili: %s", vas_type, err)
             return []
-        return result.get("serviceNotifications", [])
+        if (result.get("operationResult") or {}).get("type") != 0:
+            return []
+        return result.get("serviceNotifications") or []
 
     async def _check_car_moved_notifications(self) -> None:
         try:
@@ -328,7 +391,8 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
                 "speed_kmh": latest.get("speed"), "event_date": event_dt,
                 "notification_id": latest_id,
             })
-            self.hass.components.persistent_notification.async_create(
+            persistent_notification.async_create(
+                self.hass,
                 title=f"⚠️ Auto {self.targa} spostata a motore spento!",
                 message=f"**Data:** {event_dt}\n**Velocità:** {latest.get('speed')} km/h\n**Posizione:** [Mappa](https://www.google.com/maps?q={lat},{lon})",
                 notification_id=f"unipolsai_car_moved_{latest_id}",
@@ -358,7 +422,8 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
                 "speed_kmh": latest.get("speed"), "event_date": event_dt,
                 "notification_id": latest_id,
             })
-            self.hass.components.persistent_notification.async_create(
+            persistent_notification.async_create(
+                self.hass,
                 title=f"🚨 Auto {self.targa} uscita dalla zona!",
                 message=f"**Data:** {event_dt}\n**Velocità:** {latest.get('speed')} km/h\n**Posizione:** [Mappa](https://www.google.com/maps?q={lat},{lon})",
                 notification_id=f"unipolsai_target_area_{latest_id}",
@@ -389,7 +454,8 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
                 "speed_limit_kmh": latest.get("speedLimitValue"),
                 "event_date": event_dt, "notification_id": latest_id,
             })
-            self.hass.components.persistent_notification.async_create(
+            persistent_notification.async_create(
+                self.hass,
                 title=f"🚨 Auto {self.targa} ha superato il limite di velocità!",
                 message=f"**Data:** {event_dt}\n**Velocità:** {latest.get('speed')} km/h\n**Limite:** {latest.get('speedLimitValue')} km/h\n**Posizione:** [Mappa](https://www.google.com/maps?q={lat},{lon})",
                 notification_id=f"unipolsai_speed_limit_{latest_id}",
@@ -400,18 +466,13 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
     # ------------------------------------------------------------------
 
     async def _fetch_target_area(self) -> dict | None:
-        session = await self._get_session()
         url = LAST_TARGET_AREA_URL.format(targa=self.targa)
-        async with session.get(url, headers=self._auth_headers()) as resp:
-            if resp.status == 401:
-                self._token = await self._login()
-                async with session.get(url, headers=self._auth_headers()) as r2:
-                    result = await r2.json(content_type=None)
-            elif resp.status != 200:
-                return None
-            else:
-                result = await resp.json(content_type=None)
-        if result.get("operationResult", {}).get("type") != 0:
+        try:
+            result = await self._request_json("get", url)
+        except Exception as err:
+            _LOGGER.debug("UnipolSai: errore fetch targetArea: %s", err)
+            return None
+        if (result.get("operationResult") or {}).get("type") != 0:
             return None
         areas = result.get("targetArea", [])
         if isinstance(areas, list) and areas:
@@ -422,22 +483,19 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
 
     async def async_set_target_area(self, lat: float, lon: float, radius: int, active: bool = True) -> bool:
         await self._ensure_token()
-        session = await self._get_session()
         enable_url = ENABLE_VAS_URL.format(targa=self.targa, vas="targetArea")
         try:
-            async with session.post(enable_url, headers={**self._auth_headers(), "Content-Type": "application/json"}, json={"enable": "true"}) as resp:
-                pass
-        except Exception:
-            pass
+            await self._request_json("post", enable_url, json={"enable": "true"})
+        except Exception as err:
+            _LOGGER.debug("UnipolSai: attivazione servizio non confermata: %s", err)
         modify_url = MODIFY_TARGET_AREA_URL.format(targa=self.targa)
         payload = {"status": "active" if active else "notActive", "lat": lat, "lon": lon, "radius": radius}
         try:
-            async with session.post(modify_url, headers={**self._auth_headers(), "Content-Type": "application/json"}, json=payload) as resp:
-                result = await resp.json(content_type=None)
-                if result.get("operationResult", {}).get("type") == 0:
-                    self.target_area = result.get("targetArea", payload)
-                    self.async_update_listeners()
-                    return True
+            result = await self._request_json("post", modify_url, json=payload)
+            if (result.get("operationResult") or {}).get("type") == 0:
+                self.target_area = result.get("targetArea", payload)
+                self.async_update_listeners()
+                return True
         except Exception as err:
             _LOGGER.error("UnipolSai: errore set targetArea: %s", err)
         return False
@@ -457,19 +515,10 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
     # ------------------------------------------------------------------
 
     async def _fetch_speed_limit(self) -> dict | None:
-        session = await self._get_session()
         url = SPEED_LIMIT_URL.format(targa=self.targa)
         try:
-            async with session.get(url, headers=self._auth_headers()) as resp:
-                if resp.status == 401:
-                    self._token = await self._login()
-                    async with session.get(url, headers=self._auth_headers()) as r2:
-                        result = await r2.json(content_type=None)
-                elif resp.status != 200:
-                    return None
-                else:
-                    result = await resp.json(content_type=None)
-            if result.get("operationResult", {}).get("type") != 0:
+            result = await self._request_json("get", url)
+            if (result.get("operationResult") or {}).get("type") != 0:
                 return None
             return result.get("speedLimit") or result.get("lastSpeedLimit")
         except Exception as err:
@@ -479,29 +528,24 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
     async def async_set_speed_limit(self, speed_limit: int) -> bool:
         """Imposta il limite di velocità (50-150 km/h). 0 = disattiva."""
         await self._ensure_token()
-        session = await self._get_session()
 
         # Abilita il servizio
         enable_url = ENABLE_VAS_URL.format(targa=self.targa, vas="speedLimit")
         try:
-            async with session.post(enable_url, headers={**self._auth_headers(), "Content-Type": "application/json"}, json={"enable": "true"}) as resp:
-                pass
-        except Exception:
-            pass
+            await self._request_json("post", enable_url, json={"enable": "true"})
+        except Exception as err:
+            _LOGGER.debug("UnipolSai: attivazione servizio non confermata: %s", err)
 
         # Imposta il limite
         modify_url = MODIFY_SPEED_LIMIT_URL.format(targa=self.targa)
         try:
-            async with session.post(
-                modify_url,
-                headers={**self._auth_headers(), "Content-Type": "application/json"},
-                json={"speedLimit": speed_limit},
-            ) as resp:
-                result = await resp.json(content_type=None)
-                if result.get("operationResult", {}).get("type") == 0:
-                    _LOGGER.info("UnipolSai: speed limit impostato a %d km/h", speed_limit)
-                    self.async_update_listeners()
-                    return True
+            result = await self._request_json(
+                "post", modify_url, json={"speedLimit": speed_limit}
+            )
+            if (result.get("operationResult") or {}).get("type") == 0:
+                _LOGGER.info("UnipolSai: speed limit impostato a %d km/h", speed_limit)
+                self.async_update_listeners()
+                return True
         except Exception as err:
             _LOGGER.error("UnipolSai: errore set speedLimit: %s", err)
         return False
@@ -515,8 +559,6 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
         if now - self._contract_last_fetch < CONTRACT_REFRESH_INTERVAL and self.contract_data:
             return self.contract_data
 
-        session = await self._get_session()
-
         # ------------------------------------------------------------------
         # Step 1: GET /contesto-utente/v2/me/polizze
         # Chiamato dall'app all'avvio — restituisce le polizze con
@@ -525,11 +567,7 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
         if not self._chiave_contratto:
             polizze_url = f"{BASE_URL}/hub/api/priv/contesto-utente/v2/me/polizze"
             try:
-                async with session.get(polizze_url, headers=self._auth_headers()) as resp:
-                    if resp.status != 200:
-                        _LOGGER.warning("UnipolSai contratto: /me/polizze HTTP %d", resp.status)
-                        return None
-                    data = await resp.json(content_type=None)
+                data = await self._request_json("get", polizze_url)
 
                 polizze = data.get("polizze", []) if isinstance(data, dict) else data
                 polizza_raw = None
@@ -571,18 +609,12 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
 
                 timbro = ""
                 try:
-                    async with session.post(
-                        recupero_url,
-                        headers={**self._auth_headers(), "Content-Type": "application/json"},
-                        json=recupero_body,
-                    ) as resp2:
-                        if resp2.status == 200:
-                            r2data = await resp2.json(content_type=None)
-                            titoli = r2data.get("listaPolizza", [])
-                            if titoli:
-                                timbro = titoli[0].get("timbroEffettivoPagamento", "") or ""
-                        else:
-                            _LOGGER.debug("UnipolSai contratto: recuperoTitoli HTTP %d", resp2.status)
+                    r2data = await self._request_json(
+                        "post", recupero_url, json=recupero_body
+                    )
+                    titoli = r2data.get("listaPolizza", [])
+                    if titoli:
+                        timbro = titoli[0].get("timbroEffettivoPagamento", "") or ""
                 except Exception as err:
                     _LOGGER.debug("UnipolSai contratto: recuperoTitoli errore: %s", err)
 
@@ -623,21 +655,10 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
             "targa": self.targa,
         }
         try:
-            async with session.get(url, headers=self._auth_headers(), params=params) as resp:
-                if resp.status == 401:
-                    self._token = await self._login()
-                    async with session.get(url, headers=self._auth_headers(), params=params) as r2:
-                        result = await r2.json(content_type=None)
-                elif resp.status != 200:
-                    _LOGGER.warning(
-                        "UnipolSai contratto: dettaglio HTTP %d",
-                        resp.status,
-                    )
-                    return None
-                else:
-                    result = await resp.json(content_type=None)
+            result = await self._request_json("get", url, params=params)
+            contract = self._parse_contract(result)
             self._contract_last_fetch = time.monotonic()
-            return self._parse_contract(result)
+            return contract
         except Exception as err:
             _LOGGER.error("UnipolSai contratto: errore fetch dettaglio: %s", err)
             return None
@@ -689,26 +710,20 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
         Se start_date/end_date sono None usa dateRange=g (inizio contratto → oggi).
         Altrimenti usa dateRange=t con le date specificate (timestamp Unix ms).
         """
-        session = await self._get_session()
         url = VEHICLE_USAGES_URL.format(targa=self.targa)
         if start_date and end_date:
             params = {"dateRange": "t", "startDate": start_date, "endDate": end_date}
         else:
             params = {"dateRange": "g"}
         try:
-            async with session.get(url, headers=self._auth_headers(), params=params) as resp:
-                if resp.status == 401:
-                    self._token = await self._login()
-                    async with session.get(url, headers=self._auth_headers(), params=params) as r2:
-                        result = await r2.json(content_type=None)
-                elif resp.status != 200:
-                    return None
-                else:
-                    result = await resp.json(content_type=None)
+            result = await self._request_json("get", url, params=params)
             if result.get("operationResult", {}).get("type") != 0:
                 return None
             usages = result.get("vehicleUsages", [])
             return usages[0] if usages else None
+        except UnipolSaiApiError as err:
+            _LOGGER.debug("UnipolSai: vehicleUsages non disponibili: %s", err)
+            return None
         except Exception as err:
             _LOGGER.error("UnipolSai: errore vehicleUsages: %s", err)
             return None
@@ -817,7 +832,7 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
 
         try:
             await self._ensure_token()
-            position, target_area, speed_limit, contract, usages, _, _, _ = await asyncio.gather(
+            results = await asyncio.gather(
                 self._fetch_position(force_update=False),
                 self._fetch_target_area(),
                 self._fetch_speed_limit(),
@@ -829,8 +844,12 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
                 self._check_car_moved_notifications(),
                 self._check_target_area_notifications(),
                 self._check_speed_limit_notifications(),
-                return_exceptions=False,
+                return_exceptions=True,
             )
+            for result in results[1:]:
+                if isinstance(result, BaseException):
+                    raise result
+            position, target_area, speed_limit, contract, usages = results[:5]
             if target_area is not None:
                 self.target_area = target_area
             if speed_limit is not None:
@@ -840,20 +859,39 @@ class UnipolSaiCoordinator(DataUpdateCoordinator):
             if usages is not None:
                 self.vehicle_usages = usages
 
+            if isinstance(position, BaseException):
+                # Il servizio telematico può essere guasto mentre login e
+                # polizze funzionano: in quel caso restano validi i dati del
+                # contratto e solo le entità GPS diventano non disponibili.
+                if not isinstance(position, UnipolSaiApiError) or contract is None:
+                    raise position
+                if self.position_error is None:
+                    _LOGGER.warning(
+                        "UnipolSai: telematica non disponibile, restano attivi i "
+                        "dati della polizza. %s",
+                        position,
+                    )
+                self.position_error = str(position)
+                return self.data or {}
+
             # Reverse geocoding in background (non blocca l'update)
             self._schedule_reverse_geocode(position)
 
             return position
         except UpdateFailed:
             raise
-        except aiohttp.ClientError as err:
-            raise UpdateFailed(f"Errore di rete: {err}") from err
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise UpdateFailed(f"Errore di rete: {err or type(err).__name__}") from err
         except Exception as err:
             raise UpdateFailed(f"Errore imprevisto: {err}") from err
 
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
+
+    @property
+    def position_available(self) -> bool:
+        return self.position_error is None and bool(self.data)
 
     @property
     def is_pending(self) -> bool:

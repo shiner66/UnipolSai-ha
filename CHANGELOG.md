@@ -6,6 +6,27 @@ e il versioning segue [Semantic Versioning](https://semver.org/lang/it/).
 
 ---
 
+## [1.5.7] — 2026-12-31
+
+### Corretto
+- Sessione scaduta: il nuovo gateway UnipolSai risponde `403` quando manca il
+  cookie di sessione, mentre il login veniva ripetuto solo dopo un `401`. Ora
+  entrambi i casi rinnovano la sessione, con un solo login anche se le
+  richieste in parallelo falliscono insieme.
+- Se il servizio telematico è guasto ma login e polizze funzionano, i sensori
+  del contratto restano disponibili. Posizione, zona, limite di velocità e
+  allarmi risultano non disponibili invece di mostrare dati vecchi.
+- Le notifiche persistenti di auto spostata, uscita dalla zona e limite superato
+  usano l'API attuale: `hass.components` è stato rimosso da Home Assistant e
+  causava un errore proprio all'arrivo dell'allarme.
+
+### Modificato
+- Gli errori riportano codice e messaggio restituiti da UnipolSai, non solo lo
+  stato HTTP. L'indisponibilità della telematica viene segnalata nel log una
+  volta sola, fino al ripristino.
+
+---
+
 ## [1.5.6] — 2026-09-30
 
 ### Corretto

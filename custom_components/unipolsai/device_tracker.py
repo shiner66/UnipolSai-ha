@@ -30,6 +30,10 @@ class UnipolSaiTracker(CoordinatorEntity, TrackerEntity):
         self._attr_icon = "mdi:car"
 
     @property
+    def available(self) -> bool:
+        return super().available and self.coordinator.position_available
+
+    @property
     def source_type(self) -> SourceType:
         return SourceType.GPS
 
